@@ -72,6 +72,7 @@ import {
 } from "./adapter";
 import { FamilyResolver } from "./families";
 import { markApiProviders } from "./provider-marker";
+import { openProviderSwitcher, type OpenProviderSwitcher, type ProviderSwitchTarget } from "./provider-switch";
 import { chainForProvider, isChainProviderId, planChainProviders, planChanges, providersInConfig } from "./chain-providers";
 import { sameAccountIdentity, withoutWorkspace } from "./account-identity";
 import { ApiUsageStore, currentMonth, type ApiUsageFile } from "./api-usage";
@@ -292,6 +293,23 @@ type ForkOutcome =
    * provider). `autoMode`: the account was Bedrock, which can't run the fork's Claude Auto mode.
    */
   | { skipped: string; mode?: boolean; autoMode?: boolean };
+
+interface InPlaceSwitch {
+  inPlace: true;
+  to: string;
+  family: Family;
+  model: string | null;
+  modeLabel: string;
+  switched: boolean;
+  continued: boolean;
+  detail: string | null;
+}
+
+interface ProviderSwitchRoute {
+  provider: string;
+  accountId: string;
+  opened?: { session: LiveSession; binding: Binding; previousSession?: LiveSession; previousBinding?: Binding };
+}
 
 const UP_TO_DATE_DETAIL = "No update was sent: the OpenCode continuation already has everything from this agent.";
 /** Canonical pages one receipt search may read before it stops, uncertain. */
@@ -525,6 +543,8 @@ export class Service {
   private readonly openCodeForkInFlight = new Map<string, Promise<ForkOutcome>>();
   /** Interactive sessions being routed right now, and their agents. Where each opens isn't recorded yet. */
   private readonly routing = new Map<Promise<unknown>, string>();
+  /** Target accounts for new provider sessions on existing Paseo agents. */
+  private readonly providerSwitchRoutes = new Map<string, ProviderSwitchRoute>();
   /** One failover at a time per exhausted account. */
   private readonly failoverLocks = new Map<string, Mutex>();
   private readonly switchGuard = new SwitchGuard();
@@ -575,6 +595,7 @@ export class Service {
     private readonly apiUsage = new ApiUsageStore(),
     /** The host's AWS setup, for Bedrock accounts: its region and the credential check. */
     private readonly aws: BedrockHost = HOST_AWS,
+    private readonly openSwitcher: OpenProviderSwitcher = openProviderSwitcher,
   ) {
     this.adapters = Object.fromEntries(FAMILIES.map((family) => [family, adapters[family] ?? missingAdapter(family)])) as Record<Family, FamilyAdapter>;
     this.continuations = new CodexContinuations(store);
@@ -1088,6 +1109,8 @@ export class Service {
     if (this.hasRecordedMoves(await this.store.read())) await this.finishRecordedMoves();
     const now = Date.now();
     const interactive = request.purpose === "interactive";
+    const pending = this.providerSwitchRoutes.get(request.agentId);
+    const switching = interactive && request.reason === "create" && pending?.provider === request.provider ? pending : undefined;
     // The first session a reload of ours opens is the one it rolls back if the reload fails.
     const reload = interactive ? this.reloads.get(request.agentId) : undefined;
     if (reload) reload.opens += 1;
@@ -1096,7 +1119,7 @@ export class Service {
     // A new agent created on a chain's provider (picked in Paseo's provider picker or an Agent
     // profile, see server/chain-providers.ts) follows that chain from its first step, instead of the
     // default one. One whose chain was deleted follows none.
-    const picked = request.reason === "create" && interactive && isChainFamily(family) ? chainForProvider(state, request.provider) : undefined;
+    const picked = !switching && request.reason === "create" && interactive && isChainFamily(family) ? chainForProvider(state, request.provider) : undefined;
     if (picked && !state.agentChains[request.agentId]) {
       const { chainId } = picked;
       state = await this.store.update((draft) => {
@@ -1106,7 +1129,7 @@ export class Service {
     }
     // A new agent of the user's own follows the default fallback chain from its first step. An
     // agent ZeroSub creates to carry work on already has its chain (see `inheritChain`).
-    if (request.reason === "create" && isChainFamily(family) && takesNextPick(request) && state.defaultChain && !state.agentChains[request.agentId]) {
+    if (!switching && request.reason === "create" && isChainFamily(family) && takesNextPick(request) && state.defaultChain && !state.agentChains[request.agentId]) {
       const chainId = state.defaultChain;
       state = await this.store.update((draft) => {
         if (!draft.agentChains[request.agentId] && draft.chains.some((chain) => chain.id === chainId)) {
@@ -1137,10 +1160,13 @@ export class Service {
       allowNextPick: takesNextPick(request),
       step: this.stepInput(state, request.agentId, family),
     };
-    let first = chooseAccount(state, input);
+    const target = switching && findAccount(state, switching.accountId);
+    let first: RouteDecision | null = target
+      ? { account: target, bind: { accountId: target.id, source: adapter.portable ? "auto" as const : "thread" as const, at: new Date(now).toISOString() }, skipped: null }
+      : switching ? null : chooseAccount(state, input);
     // Paid fallback would put a Claude agent on Bedrock by itself: not one in Auto mode, which Bedrock
     // can't run (see `paidFor`). Its mode is asked for only then.
-    if (first && family === "claude" && input.paidFallback && isBedrockAccount(first.account)) {
+    if (!switching && first && family === "claude" && input.paidFallback && isBedrockAccount(first.account)) {
       const unpaid = chooseAccount(state, { ...input, paidFallback: false });
       if (unpaid?.account.id !== first.account.id && runsAutoMode(await this.modeOf(context.paseo, request.agentId))) {
         console.log(`[ZeroSub] ${request.agentId} not routed to ${first.account.label}: it's in Claude's Auto mode, which Bedrock can't run`);
@@ -1174,6 +1200,7 @@ export class Service {
         }
         if (decision.nextPick) draft.nextAgent[family] = null;
         const { bind } = decision;
+        const previousBinding = draft.bindings[request.agentId];
         // Don't overwrite a choice the user made while this decision was being taken.
         if (bind && bindingChanged(bind) && draft.bindings[request.agentId]?.accountId === seenBinding) {
           if (opening && !adapter.portable) opening.pin = { wrote: bind, replaced: draft.bindings[request.agentId] };
@@ -1182,6 +1209,9 @@ export class Service {
         // Paseo has opened the session without waiting: `onSessionOpen` sorts out its record.
         if (!interactive || abandoned?.aborted) return;
         const session = { accountId: decision.account.id, family, openedAt: new Date(now).toISOString() };
+        if (switching && bind && !switching.opened) {
+          switching.opened = { session, binding: bind, previousSession: draft.sessions[request.agentId], previousBinding };
+        }
         if (reload && ownReload) reload.opened = { replaced: draft.sessions[request.agentId], wrote: session };
         draft.sessions[request.agentId] = session;
         if (opening) opening.session = session;
@@ -1699,10 +1729,24 @@ export class Service {
       if (this.prefs.forkOtherProvider && (toOpenCode || otherFamily)) {
         const result = await (toOpenCode
           ? this.forkToOpenCode(paseo, agentId, "auto")
-          : this.forkToOtherProvider(paseo, agentId, family, timeline, "auto")
+          : this.forkToOtherProvider(paseo, agentId, family, timeline, "auto", undefined, endedAt)
         ).catch((error: unknown) => ({
           skipped: `Couldn't continue on ${toOpenCode ? OPENCODE_LABEL : FAMILY_LABEL[otherFamily!]}: ${describe(error)}`,
         }));
+        if ("inPlace" in result) {
+          if (result.switched) this.switchGuard.note(agentId, now);
+          await this.appendRow(paseo, agentId, {
+            ...base,
+            to: result.to,
+            toFamily: result.family,
+            reason: "exhausted",
+            sameConversation: true,
+            continued: result.continued,
+            outcome: result.switched ? "switched" : "stayed",
+            detail: joinDetails(autoModeSkip, result.detail),
+          });
+          return;
+        }
         if ("fork" in result) {
           this.switchGuard.note(agentId, now);
           if (result.reused === false) await this.linkContinuation(paseo, agentId, result.fork);
@@ -2321,10 +2365,28 @@ export class Service {
       }
       // An agent whose mode the other provider can't match isn't forked there, unless the step sets a mode itself.
       if (crossBlocked && !step.modeId) continue;
-      const result = await this.forkToOtherProvider(paseo, agentId, family, timeline, "auto", { chain, index }).catch((error: unknown) => ({
+      const result = await this.forkToOtherProvider(paseo, agentId, family, timeline, "auto", { chain, index }, endedAt).catch((error: unknown) => ({
         skipped: `Couldn't continue on ${FAMILY_LABEL[target]}: ${describe(error)}`,
         mode: false,
       }));
+      if ("inPlace" in result) {
+        if (result.switched) {
+          this.switchGuard.note(agentId, now);
+          await this.setChainStep(agentId, chain.id, index);
+        }
+        await this.appendRow(paseo, agentId, {
+          ...base,
+          to: result.to,
+          toFamily: result.family,
+          reason: "exhausted",
+          sameConversation: true,
+          continued: result.continued,
+          outcome: result.switched ? "switched" : "stayed",
+          detail: joinDetails(...autoSkips, result.detail),
+          chain: note(result.model, result.modeLabel),
+        });
+        return;
+      }
       if ("fork" in result) {
         this.switchGuard.note(agentId, now);
         if (result.reused === false) await this.linkContinuation(paseo, agentId, result.fork);
@@ -2587,6 +2649,23 @@ export class Service {
    * no more permissive than the original's, or the mode the chain's step names (the user chose it
    * there, so it may allow more); the original stays as it was.
    */
+  private forkToOtherProvider(
+    paseo: PaseoApi,
+    agentId: string,
+    family: Family,
+    timeline: readonly AgentTimelineItem[] | undefined,
+    source: "user",
+    chainTarget?: { chain: Chain; index: number },
+  ): Promise<ForkOutcome>;
+  private forkToOtherProvider(
+    paseo: PaseoApi,
+    agentId: string,
+    family: Family,
+    timeline: readonly AgentTimelineItem[] | undefined,
+    source: "auto",
+    chainTarget: { chain: Chain; index: number } | undefined,
+    endedAt: number,
+  ): Promise<ForkOutcome | InPlaceSwitch>;
   private async forkToOtherProvider(
     paseo: PaseoApi,
     agentId: string,
@@ -2595,7 +2674,8 @@ export class Service {
     source: "auto" | "user",
     /** A fallback chain's step to fork to: its account (or its pool's roomiest subscription), model and thinking. */
     chainTarget?: { chain: Chain; index: number },
-  ): Promise<ForkOutcome> {
+    endedAt?: number,
+  ): Promise<ForkOutcome | InPlaceSwitch> {
     const other = OTHER_FAMILY[family];
     if (!other) return { skipped: `${FAMILY_LABEL[family]} agents don't carry on with another provider.` };
     const step = chainTarget?.chain.steps[chainTarget.index];
@@ -2685,6 +2765,20 @@ export class Service {
     const label = targetModes.find((mode) => mode.id === modeId)?.label ?? modeId;
     const modeNote = missing ? `${missing}, so the new agent got “${label}”, the closest to this agent's mode that allows no more.` : undefined;
 
+    if (endedAt !== undefined) {
+      const switched = await this.switchProviderInPlace(paseo, original, account, endedAt, label, {
+        provider,
+        modeId,
+        model: step?.model ?? null,
+        thinkingOptionId: step?.thinking ?? null,
+        text: this.prefs.continuePrompt,
+      });
+      if (switched) return {
+        ...switched,
+        detail: joinDetails(switched.detail, missing ? `${missing}. Used “${label}” for the switch.` : null, isLastResort(account) ? paidFallbackNote(account) : null),
+      };
+    }
+
     // Every check that can refuse has passed, so the stale reservation goes now.
     if (reservation) {
       await this.store.update((draft) => {
@@ -2725,6 +2819,63 @@ export class Service {
       ...(modeNote ? { modeNote } : {}),
       ...(isLastResort(account) ? { detail: paidFallbackNote(account) } : {}),
     };
+  }
+
+  /** Ask Paseo to replace the provider session while retaining the agent, tab and timeline. */
+  private async switchProviderInPlace(
+    paseo: PaseoApi,
+    original: Agent,
+    account: StoredAccount,
+    endedAt: number,
+    modeLabel: string,
+    target: ProviderSwitchTarget,
+  ): Promise<InPlaceSwitch | null> {
+    const agentId = original.id;
+    const fromProvider = original.provider;
+    const result = (switched: boolean, continued: boolean, detail: string | null): InPlaceSwitch => ({
+      inPlace: true, to: account.label, family: account.family, model: target.model ?? null,
+      modeLabel, switched, continued, detail,
+    });
+    let client;
+    try {
+      client = await this.openSwitcher();
+    } catch (error) {
+      return result(false, false, `Couldn't connect to Paseo for the in-chat switch: ${describe(error)}`);
+    }
+    if (!client) return null;
+    const route: ProviderSwitchRoute = { provider: target.provider, accountId: account.id };
+    try {
+      const current = await waitForSource(paseo, original, "auto").catch(() => null);
+      if (this.turnAt.get(agentId) !== endedAt || !current ||
+          current.provider !== fromProvider || current.currentModeId !== original.currentModeId) {
+        return result(false, false, "The chat changed before ZeroSub could switch providers.");
+      }
+      this.providerSwitchRoutes.set(agentId, route);
+      const response = await client.switchAgentProvider(agentId, target);
+      const switched = (response.agent?.provider ?? (await agentInfo(paseo, agentId))?.provider) === target.provider;
+      const routed = (await this.store.read()).sessions[agentId]?.accountId === account.id;
+      return result(switched, switched && routed, switched && routed ? null : "Paseo didn't confirm the switch on the selected ZeroSub account.");
+    } catch (error) {
+      const current = await agentInfo(paseo, agentId);
+      const switched = current?.provider === target.provider;
+      const opened = route.opened;
+      // Only an explicit rejection on the original provider proves the target session didn't commit.
+      if (opened && error instanceof Error && error.name === "AgentProviderSwitchError" && current?.provider === fromProvider) {
+        await this.store.update((draft) => {
+          const session = draft.sessions[agentId];
+          if (session?.openedAt !== opened.session.openedAt || session.accountId !== opened.session.accountId) return;
+          if (opened.previousSession) draft.sessions[agentId] = opened.previousSession;
+          else delete draft.sessions[agentId];
+          if (!sameBinding(draft.bindings[agentId], opened.binding)) return;
+          if (opened.previousBinding) draft.bindings[agentId] = opened.previousBinding;
+          else delete draft.bindings[agentId];
+        });
+      }
+      return result(switched, false, `Paseo couldn't complete the in-chat switch: ${describe(error)}`);
+    } finally {
+      this.providerSwitchRoutes.delete(agentId);
+      await client.close().catch(() => undefined);
+    }
   }
 
   /**

@@ -27,7 +27,7 @@ function cause(row: SwitchRow): string | null {
 
 /** The work went on in a new agent on the other provider (Claude ↔ ChatGPT), or on OpenCode. */
 export function isFork(row: SwitchRow): boolean {
-  return row.toProvider !== null || (row.toFamily !== null && row.toFamily !== row.family);
+  return !row.sameConversation && (row.toProvider !== null || (row.toFamily !== null && row.toFamily !== row.family));
 }
 
 export function describeRow(row: SwitchRow): string {
@@ -53,7 +53,7 @@ export function describeRow(row: SwitchRow): string {
     // A fork to the other provider moved to an account; an OpenCode fork has none to name.
     return `${lead} continues on ${destination} in a new agent: “${title}”${row.toProvider ? "." : ` (${row.to}).`}${detail}`;
   }
-  if (row.reason === "exhausted") {
+  if (row.reason === "exhausted" && !row.sameConversation) {
     const reset = formatResetIn(row.resetsAt);
     return `Every ${FAMILY_LABEL[row.family]} account is at its limit${
       reset ? `; ${row.from ?? "this one"} resets ${reset}` : ""
@@ -82,7 +82,8 @@ export function describeRow(row: SwitchRow): string {
       const from =
         row.from && row.reason !== "limit" && row.reason !== "signed_out" && row.reason !== "disabled" && row.reason !== "room" ? `from ${row.from} ` : "";
       const place = row.sameConversation ? " in this conversation" : "";
-      return `${lead}Switched ${from}to ${row.to}${place}${row.continued ? " and carried on" : ""}.${row.detail ? ` ${row.detail}` : ""}`;
+      const destination = row.toFamily && row.toFamily !== row.family ? `${FAMILY_LABEL[row.toFamily]} (${row.to})` : row.to;
+      return `${lead}Switched ${from}to ${destination}${place}${row.continued ? " and carried on" : ""}.${row.detail ? ` ${row.detail}` : ""}`;
     }
   }
 }

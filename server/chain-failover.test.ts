@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { FamilyAdapter, UsageRead } from "./adapter";
 import type { FamilyResolver } from "./families";
 import type { Reopener } from "./reopen";
+import type { ProviderSwitchTarget } from "./provider-switch";
 import { Service } from "./service";
 import { MAIN_ACCOUNT_ID, StateStore, type StoredState } from "./state";
 import type { ChainStep } from "../shared/chains";
@@ -94,6 +95,7 @@ interface Options {
   more?: Array<Record<string, unknown>>;
   /** A banked reset can be spent on the Claude accounts. */
   redeemable?: boolean;
+  nativeSwitch?: "success" | "rejected" | "committed-error";
 }
 
 /** Whether the adapters' banked resets work (see `Options.redeemable`). */
@@ -188,6 +190,7 @@ async function setUp(options: Options) {
     },
   };
   const context = { paseo } as never;
+  const nativeRequests: Array<{ id: string; target: ProviderSwitchTarget }> = [];
   let service!: Service;
   const reopener = {
     locate: async () => "/usr/local/bin/paseo",
@@ -203,6 +206,24 @@ async function setUp(options: Options) {
     store,
     { resolve: async () => ({ claude: "claude" as const, codex: "codex" as const, ...options.families }), invalidate: () => undefined } as unknown as FamilyResolver,
     reopener as unknown as Reopener,
+    undefined,
+    undefined,
+    async () => options.nativeSwitch ? {
+      connect: async () => undefined,
+      close: async () => undefined,
+      getLastServerInfoMessage: () => ({ features: { providerSwitching: true } }),
+      switchAgentProvider: async (id, target) => {
+        nativeRequests.push({ id, target });
+        await service.onSessionOpen({ agentId: id, provider: target.provider, reason: "create", purpose: "interactive", env: {} } as never, context);
+        if (options.nativeSwitch !== "rejected") source.provider = target.provider;
+        if (options.nativeSwitch !== "success") {
+          const error = new Error("Paseo rejected the switch");
+          error.name = "AgentProviderSwitchError";
+          throw error;
+        }
+        return { agent: source };
+      },
+    } : null,
   );
   services.push(service);
   const limitTurn = () =>
@@ -211,10 +232,55 @@ async function setUp(options: Options) {
       context,
     );
   const rows = (agentId = AGENT) => notes.filter((note) => note.agentId === agentId && note.kind === "zerosub-switch").map((note) => note.data);
-  return { service, store, paseo, created, notes, rows, limitTurn, context, config, patches, agents, redeems };
+  return { service, store, paseo, created, notes, rows, limitTurn, context, config, patches, agents, redeems, nativeRequests };
 }
 
 describe("fallback chains", () => {
+  it("changes providers on the same agent and preserves the chain and next-new-agent pick", async () => {
+    const { store, rows, created, limitTurn, nativeRequests } = await setUp({
+      steps: [pool("claude"), pool("codex", "gpt-5.6-sol", "auto")],
+      nativeSwitch: "success",
+    });
+    const pick = { accountId: CODEX, until: inFuture() };
+    await store.update((state) => { state.nextAgent.codex = pick; });
+    await limitTurn();
+    expect(nativeRequests).toEqual([{ id: AGENT, target: expect.objectContaining({ provider: "codex", model: "gpt-5.6-sol", modeId: "auto" }) }]);
+    const state = await store.read();
+    expect(state.sessions[AGENT]).toMatchObject({ family: "codex", accountId: CODEX });
+    expect(state.bindings[AGENT]).toMatchObject({ source: "thread", accountId: CODEX });
+    expect(state.agentChains[AGENT]).toMatchObject({ chainId: "work", step: 1 });
+    expect(state.nextAgent.codex).toMatchObject(pick);
+    expect(created).toHaveLength(0);
+    expect(rows().at(-1)).toMatchObject({ sameConversation: true, outcome: "switched", continued: true });
+  });
+
+  it("uses the same agent for an automatic provider switch outside a chain", async () => {
+    const { service, store, rows, created, limitTurn, nativeRequests } = await setUp({
+      steps: [pool("claude"), pool("codex")], record: "off", nativeSwitch: "success",
+    });
+    service.setPreferences(preferences.schema.parse({ forkOtherProvider: true, paidApiFallback: false }));
+    await limitTurn();
+    expect(nativeRequests).toHaveLength(1);
+    expect(created).toHaveLength(0);
+    expect((await store.read()).agentChains[AGENT]?.chainId).toBeNull();
+    expect(rows().at(-1)).toMatchObject({ sameConversation: true, outcome: "switched", continued: true, toFamily: "codex" });
+  });
+
+  it.each(["rejected", "committed-error"] as const)("opens no tab after a %s native switch", async (nativeSwitch) => {
+    const { store, rows, created, limitTurn } = await setUp({
+      steps: [pool("claude"), pool("codex"), api(KEY)],
+      nativeSwitch,
+    });
+    await limitTurn();
+    const switched = nativeSwitch === "committed-error";
+    const state = await store.read();
+    expect(state.sessions[AGENT]?.accountId).toBe(switched ? CODEX : CLAUDE);
+    expect(state.bindings[AGENT]?.accountId).toBe(switched ? CODEX : undefined);
+    expect(state.agentChains[AGENT]?.step).toBe(switched ? 1 : 0);
+    expect(created).toHaveLength(0);
+    expect(rows().at(-1)).toMatchObject({ sameConversation: true, outcome: switched ? "switched" : "stayed", continued: false });
+  });
+
   it("moves on to a step of the same family in place", async () => {
     const { store, rows, created, limitTurn } = await setUp({ steps: [pool("claude"), api(BEDROCK)] });
     await limitTurn();
